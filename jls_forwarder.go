@@ -1485,3 +1485,13 @@ func (c *JLSConfig) handshakeConfig() *handshake.JLSServerConfig {
 }
 
 // JLS END
+
+// JLS BEGIN: handshake-level view of the JLS client user.
+func (c *JLSConfig) clientUser() *handshake.JLSUser {
+	if c == nil {
+		return nil
+	}
+	return c.User
+}
+
+// JLS END

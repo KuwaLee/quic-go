@@ -71,6 +71,7 @@ func TestErrorBeforeClientHelloGeneration(t *testing.T) {
 		tlsConf,
 		false,
 		false,
+		nil, // JLS
 		utils.NewRTTStats(),
 		nil,
 		utils.DefaultLogger.WithPrefix("client"),
@@ -194,6 +195,7 @@ func handshakeWithTLSConf(
 		clientConf,
 		enable0RTT,
 		false,
+		nil, // JLS
 		clientRTTStats,
 		nil,
 		utils.DefaultLogger.WithPrefix("client"),
@@ -290,6 +292,7 @@ func TestTransportParameters(t *testing.T) {
 		clientConf,
 		false,
 		false,
+		nil, // JLS
 		utils.NewRTTStats(),
 		nil,
 		utils.DefaultLogger.WithPrefix("client"),

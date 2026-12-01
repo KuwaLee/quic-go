@@ -4,16 +4,21 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"net"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 
 	"github.com/apernet/quic-go/internal/handshake"
 	"github.com/apernet/quic-go/internal/monotime"
 	"github.com/apernet/quic-go/internal/protocol"
 	"github.com/apernet/quic-go/internal/qerr"
+	"github.com/apernet/quic-go/internal/testdata"
 	"github.com/apernet/quic-go/internal/utils"
 	"github.com/apernet/quic-go/internal/wire"
 	"github.com/apernet/quic-go/qlog"
@@ -26,9 +31,11 @@ import (
 
 type testServer struct{ *baseServer }
 
+// JLS BEGIN: extend server test setup with per-test JLS TLS configuration.
 type serverOpts struct {
 	eventRecorder             *events.Recorder
 	config                    *Config
+	tlsConfig                 *tls.Config
 	tokenGeneratorKey         TokenGeneratorKey
 	maxTokenAge               time.Duration
 	useRetry                  bool
@@ -63,15 +70,21 @@ func newTestServer(t *testing.T, serverOpts *serverOpts) *testServer {
 	require.NoError(t, err)
 	verifySourceAddress := func(net.Addr) bool { return serverOpts.useRetry }
 	config := populateConfig(serverOpts.config)
+	// JLS BEGIN: allow server tests to pass a TLS config (JLS needs a certificate).
+	tlsConfig := serverOpts.tlsConfig
+	if tlsConfig == nil {
+		tlsConfig = &tls.Config{}
+	}
+	// JLS END
 	tr := &Transport{Conn: newUDPConnLocalhost(t)}
 	tr.init(true)
 	s := newServer(
 		c,
 		(*packetHandlerMap)(tr),
 		&protocol.DefaultConnectionIDGenerator{},
-		&statelessResetter{},
+		newStatelessResetter(nil), // JLS: tests may create real connections
 		func(ctx context.Context, _ *ClientInfo) (context.Context, error) { return ctx, nil },
-		&tls.Config{},
+		tlsConfig,
 		config,
 		serverOpts.eventRecorder,
 		func() {},
@@ -384,7 +397,106 @@ func TestServerVersionNegotiation(t *testing.T) {
 	t.Run("disabled", func(t *testing.T) {
 		testServerVersionNegotiation(t, false)
 	})
+	// JLS BEGIN: unsupported versions are classified by the camouflage upstream.
+	t.Run("JLS forwards unsupported version", func(t *testing.T) {
+		conn := newUDPConnLocalhost(t)
+		var dialCount atomic.Int32
+		var eventRecorder events.Recorder
+		server := newTestServer(t, &serverOpts{
+			eventRecorder:             &eventRecorder,
+			disableVersionNegotiation: true,
+			config: &Config{
+				Versions: []Version{protocol.Version1},
+				JLSConfig: &JLSConfig{
+					Users:        []JLSUser{{Username: "user", Password: "password"}},
+					UpstreamAddr: "127.0.0.1:443",
+					PacketDialer: func(context.Context, string, string) (net.PacketConn, net.Addr, error) {
+						dialCount.Add(1)
+						return nil, nil, nil
+					},
+				},
+			},
+			tlsConfig: testdata.GetTLSConfig(),
+		})
+
+		packet := getLongHeaderPacket(t, conn.LocalAddr(), &wire.ExtendedHeader{
+			Header: wire.Header{
+				Type:             protocol.PacketTypeInitial,
+				SrcConnectionID:  protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5}),
+				DestConnectionID: protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8}),
+				Version:          0xff00001d,
+			},
+			PacketNumberLen: protocol.PacketNumberLen4,
+		}, make([]byte, protocol.MinUnknownVersionPacketSize))
+
+		server.handlePacket(packet)
+		require.Eventually(t, func() bool { return dialCount.Load() == 1 }, time.Second, 10*time.Millisecond)
+	})
+	// JLS END
 }
+
+// JLS BEGIN: pre-connection rejects use bounded camouflage forwarding.
+
+func TestJLSServerForwardsPreConnectionRejects(t *testing.T) {
+	for _, test := range []struct {
+		name                  string
+		packet                func(*testing.T, net.Addr) receivedPacket
+		exhaustAuthentication bool
+	}{
+		{
+			name: "short DCID",
+			packet: func(t *testing.T, addr net.Addr) receivedPacket {
+				return getValidInitialPacket(t, addr, randConnID(5), randConnID(7))
+			},
+		},
+		{
+			name: "greased Fixed Bit",
+			packet: func(t *testing.T, addr net.Addr) receivedPacket {
+				packet := getValidInitialPacket(t, addr, randConnID(8), randConnID(7))
+				packet.data[0] &^= 0x40
+				return packet
+			},
+		},
+		{
+			name: "authentication capacity exhausted",
+			packet: func(t *testing.T, addr net.Addr) receivedPacket {
+				return getValidInitialPacket(t, addr, randConnID(8), randConnID(7))
+			},
+			exhaustAuthentication: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			upstream, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer upstream.Close()
+			server := newTestServer(t, &serverOpts{
+				config: &Config{JLSConfig: &JLSConfig{
+					Users:        []JLSUser{{Username: "user", Password: "password"}},
+					UpstreamAddr: upstream.LocalAddr().String(),
+					PacketDialer: testJLSDialer(t, upstream),
+				}},
+				tlsConfig: testdata.GetTLSConfig(),
+			})
+			if test.exhaustAuthentication {
+				server.jlsForwarder.mu.Lock()
+				server.jlsForwarder.authenticationCount = jlsMaxAuthenticatingConns
+				server.jlsForwarder.mu.Unlock()
+			}
+
+			conn := newUDPConnLocalhost(t)
+			packet := test.packet(t, conn.LocalAddr())
+			want := append([]byte(nil), packet.data...)
+			server.handlePacket(packet)
+			require.NoError(t, upstream.SetReadDeadline(time.Now().Add(time.Second)))
+			buf := make([]byte, len(want))
+			n, _, err := upstream.ReadFrom(buf)
+			require.NoError(t, err)
+			require.Equal(t, want, buf[:n])
+		})
+	}
+}
+
+// JLS END
 
 func testServerVersionNegotiation(t *testing.T, enabled bool) {
 	conn := newUDPConnLocalhost(t)
@@ -574,6 +686,266 @@ func TestServerTokenValidation(t *testing.T) {
 		testServerTokenValidation(t, server, &eventRecorder, conn, token, false, false, true)
 	})
 }
+
+// JLS BEGIN: forwarding behavior after endpoint and TLS validation.
+func getJLSClientHello(t testing.TB, config *utls.Config) []byte {
+	t.Helper()
+	c := utls.QUICClient(&utls.QUICConfig{TLSConfig: config})
+	c.SetTransportParameters((&wire.TransportParameters{
+		InitialSourceConnectionID: protocol.ParseConnectionID([]byte{9, 8, 7, 6}),
+	}).Marshal(protocol.PerspectiveClient))
+	require.NoError(t, c.Start(context.Background()))
+	ev := c.NextEvent()
+	require.Equal(t, utls.QUICWriteData, ev.Kind)
+	require.NoError(t, checkClientHello(ev.Data))
+	return ev.Data
+}
+
+func TestJLSServerValidatesTokenBeforeForwarding(t *testing.T) {
+	makeServer := func(t *testing.T, dialCount *atomic.Int32, useRetry bool) (*testServer, *events.Recorder) {
+		t.Helper()
+		eventRecorder := &events.Recorder{}
+		return newTestServer(t, &serverOpts{
+			eventRecorder: eventRecorder,
+			newConn:       newConnection,
+			config: &Config{JLSConfig: &JLSConfig{
+				Users:        []JLSUser{{Username: "user", Password: "password"}},
+				UpstreamAddr: "127.0.0.1:443",
+				PacketDialer: func(context.Context, string, string) (net.PacketConn, net.Addr, error) {
+					dialCount.Add(1)
+					return nil, nil, nil
+				},
+			}},
+			tlsConfig: testdata.GetTLSConfig(),
+			useRetry:  useRetry,
+		}), eventRecorder
+	}
+	makePacket := func(t *testing.T, token []byte) receivedPacket {
+		t.Helper()
+		clientHello, err := getClientHello("example.com")
+		require.NoError(t, err)
+		data := composeJLSInitialPacketWithToken(
+			t,
+			protocol.Version1,
+			[]byte{1, 2, 3, 4, 5, 6, 7, 8},
+			clientHello,
+			token,
+		)
+		if len(data) < protocol.MinInitialPacketSize {
+			data = append(data, make([]byte, protocol.MinInitialPacketSize-len(data))...)
+		}
+		buf := getLargePacketBuffer()
+		buf.Data = append(buf.Data, data...)
+		return receivedPacket{
+			data:       buf.Data,
+			buffer:     buf,
+			remoteAddr: newUDPConnLocalhost(t).LocalAddr(),
+		}
+	}
+
+	t.Run("no token", func(t *testing.T) {
+		var dialCount atomic.Int32
+		server, _ := makeServer(t, &dialCount, false)
+		server.handlePacket(makePacket(t, nil))
+		require.Eventually(t, func() bool { return dialCount.Load() == 1 }, time.Second, time.Millisecond)
+	})
+
+	t.Run("undecodable token with retry", func(t *testing.T) {
+		var dialCount atomic.Int32
+		server, eventRecorder := makeServer(t, &dialCount, true)
+		server.handlePacket(makePacket(t, []byte("invalid token")))
+		require.Eventually(t, func() bool {
+			return len(eventRecorder.Events(qlog.PacketSent{})) > 0
+		}, time.Second, time.Millisecond)
+		require.Equal(t, int32(0), dialCount.Load())
+	})
+
+	t.Run("undecodable token without retry", func(t *testing.T) {
+		var dialCount atomic.Int32
+		server, _ := makeServer(t, &dialCount, false)
+		server.handlePacket(makePacket(t, []byte("invalid token")))
+		require.Eventually(t, func() bool { return dialCount.Load() == 1 }, time.Second, time.Millisecond)
+	})
+}
+
+func TestJLSServerForwardsOriginalDatagramsAfterTLSFailure(t *testing.T) {
+	// Adapted from jls-quic-go: the JLS users live in Config.JLSConfig and the
+	// JLS ClientHello comes from uTLS. jls-quic-go's "JLS disabled by TLS
+	// callback" case does not apply: a JLS server here rejects
+	// GetConfigForClient.
+	user := utls.JLSUser{Username: "user", Password: "password"}
+	for _, test := range []struct {
+		name        string
+		clientHello func(testing.TB) []byte
+		serverALPN  []string
+	}{
+		{
+			name: "authentication failure",
+			clientHello: func(t testing.TB) []byte {
+				t.Helper()
+				clientHello, err := getClientHello("example.com")
+				require.NoError(t, err)
+				return clientHello
+			},
+		},
+		{
+			name: "ALPN mismatch after authentication",
+			clientHello: func(t testing.TB) []byte {
+				return getJLSClientHello(t, &utls.Config{
+					ServerName:         "example.com",
+					MinVersion:         utls.VersionTLS13,
+					InsecureSkipVerify: true,
+					CurvePreferences:   []utls.CurveID{utls.CurveP256},
+					NextProtos:         []string{"h3"},
+					JLSConfig:          &utls.JLSConfig{Enable: true, User: user},
+				})
+			},
+			serverALPN: []string{"http/1.1"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			upstream, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer upstream.Close()
+			serverTLSConfig := testdata.GetTLSConfig()
+			serverTLSConfig.NextProtos = test.serverALPN
+
+			server := newTestServer(t, &serverOpts{
+				newConn: newConnection,
+				config: &Config{JLSConfig: &JLSConfig{
+					Users:        []JLSUser{{Username: user.Username, Password: user.Password}},
+					UpstreamAddr: upstream.LocalAddr().String(),
+					PacketDialer: testJLSDialer(t, upstream),
+				}},
+				tlsConfig: serverTLSConfig,
+			})
+			clientConn := newUDPConnLocalhost(t)
+			defer clientConn.Close()
+			clientHello := test.clientHello(t)
+			dcid := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+			split := len(clientHello) / 2
+			first := composeJLSInitialPacketWithOffsetAndNumber(t, protocol.Version1, dcid, clientHello[:split], 0, 1)
+			second := composeJLSInitialPacketWithOffsetAndNumber(t, protocol.Version1, dcid, clientHello[split:], protocol.ByteCount(split), 2)
+			if len(first) < protocol.MinInitialPacketSize {
+				first = append(first, make([]byte, protocol.MinInitialPacketSize-len(first))...)
+			}
+			if len(second) < protocol.MinInitialPacketSize {
+				second = append(second, make([]byte, protocol.MinInitialPacketSize-len(second))...)
+			}
+
+			server.handlePacket(newJLSReceivedPacket(first, clientConn.LocalAddr()))
+			server.handlePacket(newJLSReceivedPacket(second, clientConn.LocalAddr()))
+
+			require.NoError(t, upstream.SetReadDeadline(time.Now().Add(time.Second)))
+			buf := make([]byte, protocol.MaxPacketBufferSize)
+			for i, expected := range [][]byte{first, second} {
+				n, _, readErr := upstream.ReadFrom(buf)
+				require.NoError(t, readErr, "reading forwarded datagram %d", i)
+				require.Equal(t, expected, buf[:n])
+			}
+		})
+	}
+}
+
+func TestJLSServerForwardsPreAuthenticationTransportError(t *testing.T) {
+	upstream, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer upstream.Close()
+	server := newTestServer(t, &serverOpts{
+		newConn: newConnection,
+		config: &Config{JLSConfig: &JLSConfig{
+			Users:        []JLSUser{{Username: "user", Password: "password"}},
+			UpstreamAddr: upstream.LocalAddr().String(),
+			PacketDialer: testJLSDialer(t, upstream),
+		}},
+		tlsConfig: testdata.GetTLSConfig(),
+	})
+
+	client := newUDPConnLocalhost(t)
+	defer client.Close()
+	payload, err := (&wire.StreamFrame{StreamID: 0, Data: []byte("probe")}).Append(nil, protocol.Version1)
+	require.NoError(t, err)
+	packet := composeJLSInitialPacketPayload(
+		t,
+		protocol.Version1,
+		[]byte{1, 2, 3, 4, 5, 6, 7, 8},
+		nil,
+		1,
+		payload,
+	)
+	packet = append(packet, make([]byte, protocol.MinInitialPacketSize-len(packet))...)
+	received := newJLSReceivedPacket(packet, client.LocalAddr())
+	received.rcvTime = monotime.Now()
+	server.handlePacket(received)
+
+	require.NoError(t, upstream.SetReadDeadline(time.Now().Add(time.Second)))
+	forwarded := make([]byte, protocol.MaxPacketBufferSize)
+	n, _, err := upstream.ReadFrom(forwarded)
+	require.NoError(t, err)
+	require.Equal(t, packet, forwarded[:n])
+
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
+	_, _, err = client.ReadFrom(make([]byte, protocol.MaxPacketBufferSize))
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout(), "local CONNECTION_CLOSE reached the client: %v", err)
+}
+
+func TestJLSServerForwardsUnsupportedVersions(t *testing.T) {
+	upstream, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer upstream.Close()
+
+	const (
+		reservedVersion     = protocol.Version(0x0a1a2a3a)
+		unadvertisedVersion = protocol.Version(0x12345678)
+	)
+	server := newTestServer(t, &serverOpts{
+		newConn: newConnection,
+		config: &Config{
+			Versions: []Version{protocol.Version1},
+			JLSConfig: &JLSConfig{
+				Users:        []JLSUser{{Username: "user", Password: "password"}},
+				UpstreamAddr: upstream.LocalAddr().String(),
+				PacketDialer: testJLSDialer(t, upstream),
+			},
+		},
+		tlsConfig: testdata.GetTLSConfig(),
+	})
+
+	for _, test := range []struct {
+		name    string
+		version protocol.Version
+		size    int
+	}{
+		{name: "Reserved", version: reservedVersion, size: protocol.MinUnknownVersionPacketSize},
+		{name: "UnadvertisedSmallPacket", version: unadvertisedVersion, size: protocol.MinUnknownVersionPacketSize - 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clientConn := newUDPConnLocalhost(t)
+			defer clientConn.Close()
+			remote := clientConn.LocalAddr()
+			packet := make([]byte, test.size)
+			packet[0] = 0xc0
+			binary.BigEndian.PutUint32(packet[1:5], uint32(test.version))
+			packet[5] = 8
+			copy(packet[6:14], []byte{1, 2, 3, 4, 5, 6, 7, 8})
+			packet[14] = 8
+			copy(packet[15:23], []byte{8, 7, 6, 5, 4, 3, 2, 1})
+			server.handlePacket(newJLSReceivedPacket(packet, remote))
+
+			require.NoError(t, upstream.SetReadDeadline(time.Now().Add(time.Second)))
+			got := make([]byte, len(packet)+1)
+			n, forwardAddr, err := upstream.ReadFrom(got)
+			require.NoError(t, err, "version %#x", test.version)
+			require.Equal(t, packet, got[:n], "version %#x", test.version)
+			_, err = upstream.WriteTo([]byte("response"), forwardAddr)
+			require.NoError(t, err)
+		})
+	}
+}
+
+// JLS END
 
 func testServerTokenValidation(
 	t *testing.T,

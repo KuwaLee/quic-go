@@ -30,11 +30,21 @@ var _ tlsQUICConn = (*utlsQUICConn)(nil)
 // own SessionState with unexported internals, so a uTLS session cannot be
 // converted into the *tls.SessionState the resumption path expects. The events
 // are turned off at the source rather than half-supported.
-func newUTLSQUICClient(tlsConf *tls.Config) (*utlsQUICConn, error) {
+func newUTLSQUICClient(tlsConf *tls.Config, jlsUser *JLSUser) (*utlsQUICConn, error) {
 	uConf, err := utlsConfigFromStd(tlsConf)
 	if err != nil {
 		return nil, err
 	}
+	// JLS BEGIN: authenticate with ShadowQUIC JLS. Once the server is
+	// authenticated, uTLS skips the certificate checks; otherwise they run as
+	// usual against the camouflage server.
+	if jlsUser != nil {
+		uConf.JLSConfig = &utls.JLSConfig{
+			Enable: true,
+			User:   utls.JLSUser{Username: jlsUser.Username, Password: jlsUser.Password},
+		}
+	}
+	// JLS END
 	spec := chromeQUICClientHelloSpec(tlsConf.NextProtos)
 
 	conn := utls.UQUICClient(&utls.QUICConfig{TLSConfig: uConf}, utls.HelloCustom)
@@ -264,3 +274,13 @@ func stdEncryptionLevel(l utls.QUICEncryptionLevel) tls.QUICEncryptionLevel {
 		panic(fmt.Sprintf("handshake BUG: unknown uTLS encryption level %d", l))
 	}
 }
+
+// JLS BEGIN: report the client's JLS authentication result.
+var _ jlsStater = (*utlsQUICConn)(nil)
+
+func (c *utlsQUICConn) jlsState() JLSState {
+	s := c.conn.ConnectionState().JLS
+	return JLSState{Status: JLSStatus(s.Status), User: s.User}
+}
+
+// JLS END

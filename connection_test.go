@@ -34,6 +34,44 @@ import (
 
 type testConnectionOpt func(*Conn)
 
+// JLS BEGIN: verify the active path MTU exposed to ShadowQUIC.
+func TestConnectionStatsReportsCurrentMTU(t *testing.T) {
+	conn := &Conn{rttStats: utils.NewRTTStats()}
+	conn.currentMTU.Store(1400)
+	require.Equal(t, uint16(1400), conn.ConnectionStats().CurrentMTU)
+}
+
+func TestJLSClientDefersAuthenticationFailureUntilFinishedIsSent(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		status      JLSStatus
+		wantPending bool
+	}{
+		{name: "Authenticated", status: JLSAuthenticated},
+		{name: "Unauthenticated", status: JLSUnauthenticated, wantPending: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			cs := mocks.NewMockCryptoSetup(mockCtrl)
+			tc := newClientTestConnection(t, mockCtrl, nil, false, connectionOptCryptoSetup(cs))
+			tc.conn.requireJLSAuthentication = true
+
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventHandshakeComplete})
+			cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{
+				JLS: handshake.JLSState{Status: test.status},
+			})
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent})
+
+			err := tc.conn.handleHandshakeEvents(monotime.Now())
+			require.NoError(t, err)
+			require.Equal(t, test.wantPending, tc.conn.jlsAuthFailurePending)
+			require.Equal(t, !test.wantPending, tc.conn.handshakeComplete)
+		})
+	}
+}
+
+// JLS END
+
 func connectionOptCryptoSetup(cs *mocks.MockCryptoSetup) testConnectionOpt {
 	return func(conn *Conn) { conn.cryptoStreamHandler = cs }
 }

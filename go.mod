@@ -34,4 +34,4 @@ tool (
 	go.uber.org/mock/mockgen
 )
 
-replace github.com/refraction-networking/utls => github.com/KuwaLee/utls v0.0.0-20261201000401-3f3707e3a5eb
+replace github.com/refraction-networking/utls => github.com/KuwaLee/utls v0.0.0-20261201014010-40b7a7059c33

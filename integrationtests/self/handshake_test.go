@@ -29,6 +29,92 @@ type tokenStore struct {
 	puts  chan<- string
 }
 
+// JLS BEGIN: ShadowQUIC JLS client, over the ChromeParrot (uTLS) path.
+
+func jlsClientConfig(user quic.JLSUser) *quic.Config {
+	return getQuicConfig(&quic.Config{ChromeParrot: true, JLSConfig: &quic.JLSConfig{User: &user}})
+}
+
+// An invalid JLS server still receives a complete camouflage handshake.
+// ChromeParrot does not offer Ed25519, so the shared certificates can't be used.
+func TestJLSClientCompletesCamouflageHandshake(t *testing.T) {
+	serverConf, clientConf := chromeCompatibleTLSConfigs(t)
+	server, err := quic.Listen(newUDPConnLocalhost(t), serverConf, getQuicConfig(nil))
+	require.NoError(t, err)
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	serverResult := make(chan error, 1)
+	go func() {
+		conn, err := server.Accept(ctx)
+		if err == nil {
+			_ = conn.CloseWithError(0, "")
+		}
+		serverResult <- err
+	}()
+
+	_, err = quic.Dial(ctx, newUDPConnLocalhost(t), server.Addr(), clientConf,
+		jlsClientConfig(quic.JLSUser{Username: "user", Password: "password"}))
+	require.ErrorIs(t, err, quic.ErrJLSAuthFailed)
+	require.NoError(t, <-serverResult)
+}
+
+func TestJLSClientAndServer(t *testing.T) {
+	user := quic.JLSUser{Username: "user", Password: "password"}
+	serverConf, clientConf := chromeCompatibleTLSConfigs(t)
+	server, err := quic.Listen(newUDPConnLocalhost(t), serverConf, getQuicConfig(&quic.Config{
+		JLSConfig: &quic.JLSConfig{Users: []quic.JLSUser{user}},
+	}))
+	require.NoError(t, err)
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	type result struct {
+		jls quic.JLSState
+		err error
+	}
+	serverResult := make(chan result, 1)
+	go func() {
+		conn, err := server.Accept(ctx)
+		if err != nil {
+			serverResult <- result{err: err}
+			return
+		}
+		str, err := conn.AcceptStream(ctx)
+		if err == nil {
+			_, err = io.Copy(str, str)
+			_ = str.Close()
+		}
+		serverResult <- result{jls: conn.ConnectionState().JLS, err: err}
+	}()
+
+	// The JLS server's certificate is irrelevant once JLS authenticates it:
+	// verification would fail here, since the client trusts no root.
+	clientTLS := &tls.Config{ServerName: clientConf.ServerName, NextProtos: clientConf.NextProtos}
+	conn, err := quic.Dial(ctx, newUDPConnLocalhost(t), server.Addr(), clientTLS, jlsClientConfig(user))
+	require.NoError(t, err)
+	defer conn.CloseWithError(0, "")
+	require.Equal(t, quic.JLSAuthenticated, conn.ConnectionState().JLS.Status)
+
+	str, err := conn.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	_, err = str.Write([]byte("hello jls"))
+	require.NoError(t, err)
+	require.NoError(t, str.Close())
+	echo, err := io.ReadAll(str)
+	require.NoError(t, err)
+	require.Equal(t, "hello jls", string(echo))
+
+	res := <-serverResult
+	require.NoError(t, res.err)
+	require.Equal(t, quic.JLSAuthenticated, res.jls.Status)
+	require.Equal(t, "user", res.jls.User)
+}
+
+// JLS END
+
 var _ quic.TokenStore = &tokenStore{}
 
 func newTokenStore(gets, puts chan<- string) quic.TokenStore {

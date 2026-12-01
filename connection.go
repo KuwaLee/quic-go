@@ -422,6 +422,9 @@ var newClientConnection = func(
 		qlogTrace:           qlogTrace,
 		versionNegotiated:   hasNegotiatedVersion,
 		version:             v,
+		// JLS BEGIN: a QUIC client configured for JLS must not accept camouflage TLS.
+		requireJLSAuthentication: conf.JLSConfig != nil && conf.JLSConfig.User != nil,
+		// JLS END
 	}
 	if qlogTrace != nil {
 		s.qlogger = qlogTrace.AddProducer()
@@ -515,6 +518,9 @@ var newClientConnection = func(
 		tlsConf,
 		enable0RTT,
 		s.config.ChromeParrot,
+		// JLS BEGIN: optional ShadowQUIC JLS client authentication.
+		s.config.JLSConfig.clientUser(),
+		// JLS END
 		s.rttStats,
 		s.qlogger,
 		logger,

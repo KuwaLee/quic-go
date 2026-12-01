@@ -76,6 +76,9 @@ func NewCryptoSetupClient(
 	tlsConf *tls.Config,
 	enable0RTT bool,
 	chromeParrot bool,
+	// JLS BEGIN: optional ShadowQUIC JLS client authentication (needs chromeParrot).
+	jlsUser *JLSUser,
+	// JLS END
 	rttStats *utils.RTTStats,
 	qlogger qlogwriter.Recorder,
 	logger utils.Logger,
@@ -95,8 +98,11 @@ func NewCryptoSetupClient(
 	cs.tlsConf = tlsConf
 	cs.allow0RTT = enable0RTT && !chromeParrot
 
+	if jlsUser != nil && !chromeParrot {
+		return nil, errors.New("quic: a JLS client requires ChromeParrot")
+	}
 	if chromeParrot {
-		conn, err := newUTLSQUICClient(tlsConf)
+		conn, err := newUTLSQUICClient(tlsConf, jlsUser)
 		if err != nil {
 			return nil, err
 		}

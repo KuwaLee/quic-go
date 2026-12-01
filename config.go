@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -26,6 +27,11 @@ func validateConfig(config *Config) error {
 	if config == nil {
 		return nil
 	}
+	// JLS BEGIN: the JLS ClientHello is built by uTLS, i.e. the ChromeParrot path.
+	if config.JLSConfig != nil && config.JLSConfig.User != nil && !config.ChromeParrot {
+		return errors.New("quic: a JLS client (JLSConfig.User) requires ChromeParrot")
+	}
+	// JLS END
 	const maxStreams = 1 << 60
 	if config.MaxIncomingStreams > maxStreams {
 		config.MaxIncomingStreams = maxStreams

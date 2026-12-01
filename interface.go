@@ -91,6 +91,12 @@ type JLSConfig struct {
 	// GetUsers, if set, is called for every new connection and takes
 	// precedence over Users, so the user list can change at runtime.
 	GetUsers func() []JLSUser
+
+	// User makes a client authenticate with JLS. Client-side only. It needs
+	// ChromeParrot, since the JLS ClientHello is built by uTLS. A server that
+	// fails JLS authentication is treated as camouflage and the connection is
+	// closed with ErrJLSAuthFailed once the handshake completes.
+	User *JLSUser
 	// ServerName, when set, must equal the SNI sent by the client.
 	ServerName string
 

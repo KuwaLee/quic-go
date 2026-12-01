@@ -97,8 +97,8 @@ type JLSConfig struct {
 	// UpstreamAddr is the camouflage server (host:port) that receives the
 	// traffic of clients failing JLS authentication.
 	UpstreamAddr string
-	// RateLimit caps forwarding to the camouflage server in bytes per second.
-	// Zero disables the limit.
+	// RateLimit caps forwarding to the camouflage server, in bits per second
+	// (like ShadowQUIC's rate-limit). Zero disables the limit.
 	RateLimit    uint64
 	PacketDialer JLSPacketDialer
 

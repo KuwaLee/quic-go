@@ -57,6 +57,9 @@ type ShortHeaderSealer interface {
 type ConnectionState struct {
 	tls.ConnectionState
 	Used0RTT bool
+	// JLS BEGIN: ShadowQUIC JLS authentication state.
+	JLS JLSState
+	// JLS END
 }
 
 // EventKind is the kind of handshake event.

@@ -54,6 +54,9 @@ type baseServer struct {
 	config  *Config
 
 	conn rawConn
+	// JLS BEGIN: internal JLS camouflage forwarder.
+	jlsForwarder *jlsForwarder
+	// JLS END
 
 	tokenGenerator *handshake.TokenGenerator
 	maxTokenAge    time.Duration
@@ -279,6 +282,9 @@ func newServer(
 		disableVersionNegotiation: disableVersionNegotiation,
 		onClose:                   onClose,
 	}
+	// JLS BEGIN: initialize forwarding inside the QUIC endpoint instead of wrapping PacketConn.
+	s.jlsForwarder = newJLSForwarder(conn, config.JLSConfig)
+	// JLS END
 	if acceptEarly {
 		s.zeroRTTQueues = map[protocol.ConnectionID]*zeroRTTQueue{}
 	}
@@ -363,6 +369,11 @@ func (s *baseServer) close(e error, transportClose bool) {
 	s.closeErr = e
 	close(s.errorChan)
 	<-s.running
+	// JLS BEGIN: close all camouflage forwarding sockets with the server.
+	if s.jlsForwarder != nil {
+		s.jlsForwarder.Close()
+	}
+	// JLS END
 	s.closeMx.Unlock()
 
 	if !transportClose {
@@ -439,8 +450,15 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		}
 		return false
 	}
+	versionSupported := protocol.IsSupportedVersion(s.config.Versions, v)
 	// send a Version Negotiation Packet if the client is speaking a different protocol version
-	if !protocol.IsSupportedVersion(s.config.Versions, v) {
+	if !versionSupported {
+		// JLS BEGIN: let the camouflage upstream classify locally unsupported versions.
+		if s.jlsForwarder != nil {
+			s.jlsForwarder.handleCamouflageVersionPacket(p)
+			return false
+		}
+		// JLS END
 		if s.disableVersionNegotiation {
 			if s.qlogger != nil {
 				s.qlogger.RecordEvent(qlog.PacketDropped{
@@ -465,6 +483,12 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		}
 		return s.enqueueVersionNegotiationPacket(p)
 	}
+	// JLS BEGIN: let the camouflage upstream classify greased QUIC Fixed Bits.
+	if s.jlsForwarder != nil && !wire.IsPotentialQUICPacket(p.data[0]) {
+		s.jlsForwarder.handleCamouflageVersionPacket(p)
+		return false
+	}
+	// JLS END
 
 	if wire.Is0RTTPacket(p.data) {
 		if !s.acceptEarlyConns {
@@ -678,6 +702,12 @@ func (s *baseServer) validateToken(token *handshake.Token, addr net.Addr) bool {
 
 func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error {
 	if len(hdr.Token) == 0 && hdr.DestConnectionID.Len() < protocol.MinConnectionIDLenInitial {
+		// JLS BEGIN: avoid a local short-DCID response fingerprint.
+		if s.forwardJLSInitialPacket(p) {
+			s.discardZeroRTTQueue(hdr.DestConnectionID)
+			return nil
+		}
+		// JLS END
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
 				Header: qlog.PacketHeader{
@@ -758,6 +788,23 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		rtt = token.RTT
 	}
 
+	// JLS BEGIN: bound unauthenticated QUIC state before constructing a connection.
+	var authentication *jlsAuthenticationReservation
+	if s.jlsForwarder != nil {
+		authentication = s.jlsForwarder.reserveAuthentication(p.remoteAddr, time.Now())
+		if authentication == nil {
+			s.discardZeroRTTQueue(hdr.DestConnectionID)
+			s.forwardJLSInitialPacket(p)
+			return nil
+		}
+		defer func() {
+			if authentication != nil {
+				authentication.release()
+			}
+		}()
+	}
+	// JLS END
+
 	config := s.config
 	clientInfo := &ClientInfo{
 		RemoteAddr:   p.remoteAddr,
@@ -835,6 +882,12 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		s.logger,
 		hdr.Version,
 	)
+	// JLS BEGIN: let quic-go and TLS decide authentication before forwarding.
+	if conn.Conn != nil {
+		conn.enableJLSForwarding(s.jlsForwarder, authentication)
+		authentication = nil
+	}
+	// JLS END
 	conn.handlePacket(p)
 	// Adding the connection will fail if the client's chosen Destination Connection ID is already in use.
 	// This is very unlikely: Even if an attacker chooses a connection ID that's already in use,
@@ -842,6 +895,9 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	// The only time this collision will occur if we receive the two Initial packets at the same time.
 	if added := s.tr.AddWithConnID(hdr.DestConnectionID, connID, conn); !added {
 		delete(s.zeroRTTQueues, hdr.DestConnectionID)
+		// JLS BEGIN: no run loop exists to release this authentication reservation.
+		conn.releaseJLSForwardCapture()
+		// JLS END
 		conn.closeWithTransportError(ConnectionRefused)
 		return nil
 	}
@@ -857,6 +913,28 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	go conn.run()
 	return nil
 }
+
+// JLS BEGIN: pre-connection camouflage forwarding helpers.
+
+func (s *baseServer) forwardJLSInitialPacket(p receivedPacket) bool {
+	if s.jlsForwarder == nil {
+		return false
+	}
+	s.jlsForwarder.handleCamouflageVersionPacket(p)
+	p.buffer.Release()
+	return true
+}
+
+func (s *baseServer) discardZeroRTTQueue(connID protocol.ConnectionID) {
+	if q, ok := s.zeroRTTQueues[connID]; ok {
+		for _, packet := range q.packets {
+			packet.buffer.Release()
+		}
+		delete(s.zeroRTTQueues, connID)
+	}
+}
+
+// JLS END
 
 func (s *baseServer) refuseNewConn(p receivedPacket, hdr *wire.Header) {
 	delete(s.zeroRTTQueues, hdr.DestConnectionID)

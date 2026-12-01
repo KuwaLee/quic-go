@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/apernet/quic-go/internal/handshake"
@@ -49,6 +50,65 @@ type TokenStore interface {
 	// multiple times in a connection.
 	Put(key string, token *ClientToken)
 }
+
+// JLS BEGIN: caller-controlled camouflage packet dialing.
+// JLSPacketDialer creates a fresh packet connection for JLS camouflage
+// forwarding and returns the resolved upstream address used with WriteTo.
+// It must return promptly when ctx is canceled.
+type JLSPacketDialer func(ctx context.Context, network, address string) (net.PacketConn, net.Addr, error)
+
+// JLSUser is a ShadowQUIC user. Username is rustls-jls's user_iv and
+// Password its user_pwd.
+type JLSUser = handshake.JLSUser
+
+// JLSStatus reports the JLS authentication result of a connection.
+type JLSStatus = handshake.JLSStatus
+
+const (
+	JLSDisabled        = handshake.JLSDisabled
+	JLSUnauthenticated = handshake.JLSUnauthenticated
+	JLSAuthenticated   = handshake.JLSAuthenticated
+)
+
+// JLSState is the JLS authentication state of a connection, available from
+// ConnectionState().JLS.
+type JLSState = handshake.JLSState
+
+// ErrJLSAuthFailed is the TLS error for a failed JLS authentication.
+var ErrJLSAuthFailed = handshake.ErrJLSAuthFailed
+
+// JLSConfig configures a ShadowQUIC JLS server.
+//
+// crypto/tls has no notion of JLS, so the users and the expected SNI are set
+// here rather than on the tls.Config. The handshake of a JLS server then runs on
+// uTLS; the tls.Config must hold static Certificates (any certificate does, the
+// client skips verification once JLS authenticates the server) and must not use
+// GetConfigForClient, GetCertificate or client authentication.
+type JLSConfig struct {
+	// Users that may authenticate. At least one is required unless GetUsers
+	// is set.
+	Users []JLSUser
+	// GetUsers, if set, is called for every new connection and takes
+	// precedence over Users, so the user list can change at runtime.
+	GetUsers func() []JLSUser
+	// ServerName, when set, must equal the SNI sent by the client.
+	ServerName string
+
+	// UpstreamAddr is the camouflage server (host:port) that receives the
+	// traffic of clients failing JLS authentication.
+	UpstreamAddr string
+	// RateLimit caps forwarding to the camouflage server in bytes per second.
+	// Zero disables the limit.
+	RateLimit    uint64
+	PacketDialer JLSPacketDialer
+
+	// ticketKey is generated once per JLSConfig and shared by its
+	// connections, so session tickets survive across connections.
+	ticketKeyOnce sync.Once
+	ticketKey     [32]byte
+}
+
+// JLS END
 
 // Err0RTTRejected is the returned from:
 //   - Open{Uni}Stream{Sync}
@@ -106,6 +166,9 @@ type Config struct {
 	// The QUIC versions that can be negotiated.
 	// If not set, it uses all versions available.
 	Versions []Version
+	// JLS BEGIN: ShadowQUIC JLS camouflage configuration.
+	JLSConfig *JLSConfig
+	// JLS END
 	// HandshakeIdleTimeout is the idle timeout before completion of the handshake.
 	// If we don't receive any packet from the peer within this time, the connection attempt is aborted.
 	// Additionally, if the handshake doesn't complete in twice this time, the connection attempt is also aborted.
@@ -240,4 +303,8 @@ type ConnectionState struct {
 	Version Version
 	// GSO says if generic segmentation offload is used.
 	GSO bool
+	// JLS BEGIN: ShadowQUIC JLS authentication state.
+	// JLS is the JLS authentication state; see Config.JLSConfig.
+	JLS JLSState
+	// JLS END
 }

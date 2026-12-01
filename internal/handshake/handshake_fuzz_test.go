@@ -284,6 +284,7 @@ func fuzzRunHandshake(
 		serverTP,
 		serverConf,
 		enable0RTTServer,
+		nil, // JLS
 		&utils.RTTStats{},
 		nil,
 		utils.DefaultLogger.WithPrefix("server"),

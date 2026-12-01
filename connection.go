@@ -166,11 +166,19 @@ type Conn struct {
 	mtuDiscoverer mtuDiscoverer // initialized when the transport parameters are received
 
 	maxPayloadSizeEstimate atomic.Uint32
+	// JLS BEGIN: expose the active path MTU through ShadowQUIC connection statistics.
+	currentMTU atomic.Uint32
+	// JLS END
 
 	initialStream       *initialCryptoStream
 	handshakeStream     *cryptoStream
 	oneRTTStream        *cryptoStream // only set for the server
 	cryptoStreamHandler cryptoStreamHandler
+	// JLS BEGIN: retain pre-authentication datagrams and enforce client authentication.
+	jlsForwardCapture        *jlsForwardCapture
+	requireJLSAuthentication bool
+	jlsAuthFailurePending    bool
+	// JLS END
 
 	notifyReceivedPacket chan struct{}
 	sendingScheduled     chan struct{}
@@ -324,6 +332,9 @@ var newConnection = func(
 		s.logger,
 	)
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
+	// JLS BEGIN: initialize ShadowQUIC's active path MTU statistic.
+	s.currentMTU.Store(uint32(s.config.InitialPacketSize))
+	// JLS END
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiLocal:   protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -366,6 +377,9 @@ var newConnection = func(
 		params,
 		tlsConf,
 		conf.Allow0RTT,
+		// JLS BEGIN: authenticate ShadowQUIC clients when configured.
+		conf.JLSConfig.handshakeConfig(),
+		// JLS END
 		s.rttStats,
 		s.qlogger,
 		logger,
@@ -457,6 +471,9 @@ var newClientConnection = func(
 		s.logger,
 	)
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
+	// JLS BEGIN: initialize ShadowQUIC's active path MTU statistic.
+	s.currentMTU.Store(uint32(s.config.InitialPacketSize))
+	// JLS END
 	oneRTTStream := newCryptoStream()
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiRemote: protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -578,6 +595,9 @@ func (c *Conn) preSetup() {
 // run the connection main loop
 func (c *Conn) run() (err error) {
 	defer func() { c.ctxCancel(err) }()
+	// JLS BEGIN: release authentication fallback capture on every connection exit.
+	defer c.releaseJLSForwardCapture()
+	// JLS END
 
 	defer func() {
 		// drain queued packets that will never be processed
@@ -704,13 +724,17 @@ runLoop:
 			c.framer.QueueControlFrame(&wire.PingFrame{})
 			c.keepAlivePingSent = true
 		} else if !c.handshakeComplete && now.Sub(c.creationTime) >= c.config.handshakeTimeout() {
-			c.destroyImpl(qerr.ErrHandshakeTimeout)
+			// JLS BEGIN: incomplete camouflage handshakes fall back without local QUIC output.
+			c.destroyImpl(c.handleJLSPreAuthFailure(qerr.ErrHandshakeTimeout))
+			// JLS END
 			break runLoop
 		} else {
 			idleTimeoutStartTime := c.idleTimeoutStartTime()
 			if (!c.handshakeComplete && now.Sub(idleTimeoutStartTime) >= c.config.HandshakeIdleTimeout) ||
 				(c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
-				c.destroyImpl(qerr.ErrIdleTimeout)
+				// JLS BEGIN: incomplete camouflage handshakes fall back without local QUIC output.
+				c.destroyImpl(c.handleJLSPreAuthFailure(qerr.ErrIdleTimeout))
+				// JLS END
 				break runLoop
 			}
 		}
@@ -745,6 +769,13 @@ runLoop:
 			c.setCloseError(&closeError{err: err})
 			break runLoop
 		}
+		// JLS BEGIN: close only after Client Finished is queued for transmission.
+		// Closing the send queue drains packets that have already consumed the Handshake stream.
+		if c.jlsAuthFailurePending && !c.handshakeStream.HasData() {
+			c.setCloseError(&closeError{err: ErrJLSAuthFailed})
+			break runLoop
+		}
+		// JLS END
 		if c.sendQueue.WouldBlock() {
 			// The send queue is still busy sending out packets. Wait until there's space to enqueue new packets.
 			sendQueueAvailable = c.sendQueue.Available()
@@ -803,6 +834,9 @@ func (c *Conn) ConnectionState() ConnectionState {
 	cs := c.cryptoStreamHandler.ConnectionState()
 	c.connState.TLS = cs.ConnectionState
 	c.connState.Used0RTT = cs.Used0RTT
+	// JLS BEGIN: report ShadowQUIC JLS authentication.
+	c.connState.JLS = cs.JLS
+	// JLS END
 	if c.peerParams != nil {
 		c.connState.SupportsDatagrams.Remote = c.supportsDatagrams()
 		c.connState.SupportsStreamResetPartialDelivery.Remote = c.peerParams.EnableResetStreamAt
@@ -850,6 +884,10 @@ type ConnectionStats struct {
 	// (does not monotonically increase, because packets that are declared lost
 	// can subsequently be received).
 	PacketsLost uint64
+	// JLS BEGIN: expose the active path MTU required by ShadowQUIC statistics.
+	// CurrentMTU is the current maximum QUIC packet size for the active path.
+	CurrentMTU uint16
+	// JLS END
 }
 
 func (c *Conn) ConnectionStats() ConnectionStats {
@@ -865,6 +903,9 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		PacketsReceived: c.connStats.PacketsReceived.Load(),
 		BytesLost:       c.connStats.BytesLost.Load(),
 		PacketsLost:     c.connStats.PacketsLost.Load(),
+		// JLS BEGIN: report the active path MTU to ShadowQUIC.
+		CurrentMTU: uint16(c.currentMTU.Load()),
+		// JLS END
 	}
 }
 
@@ -944,6 +985,9 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 		maxPacketSize = c.peerParams.MaxUDPPayloadSize
 	}
 	c.mtuDiscoverer.Reset(now, initialPacketSize, maxPacketSize)
+	// JLS BEGIN: reset ShadowQUIC's active path MTU statistic after migration.
+	c.currentMTU.Store(uint32(initialPacketSize))
+	// JLS END
 	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), packetInfo{}, utils.DefaultLogger) // TODO: find a better way
 	c.sendQueue.Close()
 	c.sendQueue = newSendQueue(c.conn)
@@ -1046,6 +1090,9 @@ func (c *Conn) handlePackets() (wasProcessed bool, _ error) {
 			datagramPayloadChecksum = qlog.CalculateDatagramPayloadChecksum(p.data)
 		}
 		processed, err := c.handleOnePacket(p, datagramPayloadChecksum)
+		// JLS BEGIN: unauthenticated peer protocol errors must follow the camouflage path.
+		err = c.handleJLSPreAuthPacketResult(err)
+		// JLS END
 		if err != nil {
 			return false, err
 		}
@@ -1984,9 +2031,16 @@ func (c *Conn) handleFrame(
 // handlePacket is called by the server with a new packet
 func (c *Conn) handlePacket(p receivedPacket) {
 	c.receivedPacketMx.Lock()
+	canQueue := c.receivedPackets.Len() < protocol.MaxConnUnprocessedPackets
+	// JLS BEGIN: forward activated flows and retain complete fallback datagrams.
+	if c.handleJLSPacket(p) {
+		c.receivedPacketMx.Unlock()
+		return
+	}
+	// JLS END
 	// Discard packets once the amount of queued packets is larger than
 	// the channel size, protocol.MaxConnUnprocessedPackets
-	if c.receivedPackets.Len() >= protocol.MaxConnUnprocessedPackets {
+	if !canQueue {
 		if c.qlogger != nil {
 			var datagramPayloadChecksum qlog.DatagramPayloadChecksum
 			if wire.IsLongHeaderPacket(p.data[0]) {
@@ -2026,7 +2080,10 @@ func (c *Conn) handleConnectionCloseFrame(frame *wire.ConnectionCloseFrame) erro
 	}
 }
 
-func (c *Conn) handleCryptoFrame(frame *wire.CryptoFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) error {
+func (c *Conn) handleCryptoFrame(frame *wire.CryptoFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) (err error) {
+	// JLS BEGIN: commit authentication or mark pre-flight failures for fallback.
+	defer func() { err = c.handleJLSHandshakeResult(err) }()
+	// JLS END
 	if err := c.cryptoStreamManager.HandleCryptoFrame(frame, encLevel); err != nil {
 		return err
 	}
@@ -2035,9 +2092,11 @@ func (c *Conn) handleCryptoFrame(frame *wire.CryptoFrame, encLevel protocol.Encr
 		if data == nil {
 			break
 		}
-		if err := c.cryptoStreamHandler.HandleMessage(data, encLevel); err != nil {
+		// JLS BEGIN: validate JLS state before publishing TLS handshake events.
+		if err := c.handleJLSCryptoData(data, encLevel); err != nil {
 			return err
 		}
+		// JLS END
 	}
 	return c.handleHandshakeEvents(rcvTime)
 }
@@ -2050,6 +2109,12 @@ func (c *Conn) handleHandshakeEvents(now monotime.Time) error {
 		case handshake.EventNoEvent:
 			return nil
 		case handshake.EventHandshakeComplete:
+			// JLS BEGIN: reject camouflage TLS without suppressing the client's Finished.
+			if c.requireJLSAuthentication && c.cryptoStreamHandler.ConnectionState().JLS.Status != JLSAuthenticated {
+				c.jlsAuthFailurePending = true
+				break
+			}
+			// JLS END
 			// Don't call handleHandshakeComplete yet.
 			// It's advantageous to process ACK frames that might be serialized after the CRYPTO frame first.
 			c.handshakeComplete = true
@@ -2165,6 +2230,9 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	// If one of the acknowledged packets was a Path MTU probe packet, this might have increased the Path MTU estimate.
 	if c.mtuDiscoverer != nil {
 		mtu := c.mtuDiscoverer.CurrentSize()
+		// JLS BEGIN: track PMTU updates for ShadowQUIC connection statistics.
+		c.currentMTU.Store(uint32(mtu))
+		// JLS END
 		maxPayloadSize := estimateMaxPayloadSize(mtu)
 		if maxPayloadSize > protocol.ByteCount(c.maxPayloadSizeEstimate.Load()) {
 			c.maxPayloadSizeEstimate.Store(uint32(maxPayloadSize))
@@ -2186,7 +2254,16 @@ func (c *Conn) handleDatagramFrame(f *wire.DatagramFrame) error {
 }
 
 func (c *Conn) setCloseError(e *closeError) {
-	c.closeErr.CompareAndSwap(nil, e)
+	// JLS BEGIN: pre-flight handshake failures switch to camouflage forwarding without a QUIC close.
+	var fallbackErr *jlsFallbackError
+	jlsFallback := errors.Is(e.err, ErrJLSAuthFailed) || errors.As(e.err, &fallbackErr)
+	if jlsFallback {
+		e.immediate = true
+	}
+	if c.closeErr.CompareAndSwap(nil, e) && jlsFallback {
+		c.forwardJLSFallback()
+	}
+	// JLS END
 	select {
 	case c.closeChan <- struct{}{}:
 	default:

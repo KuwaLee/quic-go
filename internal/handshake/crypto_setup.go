@@ -119,6 +119,9 @@ func NewCryptoSetupServer(
 	tp *wire.TransportParameters,
 	tlsConf *tls.Config,
 	allow0RTT bool,
+	// JLS BEGIN: optional ShadowQUIC JLS authentication.
+	jls *JLSServerConfig,
+	// JLS END
 	rttStats *utils.RTTStats,
 	qlogger qlogwriter.Recorder,
 	logger utils.Logger,
@@ -138,6 +141,17 @@ func NewCryptoSetupServer(
 	tlsConf = setupConfigForServer(tlsConf, localAddr, remoteAddr)
 
 	cs.tlsConf = tlsConf
+	// JLS BEGIN: JLS handshakes run on uTLS, which carries the JLS hooks.
+	if jls != nil {
+		conn, err := newUTLSQUICServer(tlsConf, jls, localAddr, remoteAddr)
+		if err != nil {
+			cs.conn = failedTLSConn{err: err}
+		} else {
+			cs.conn = conn
+		}
+		return cs
+	}
+	// JLS END
 	cs.conn = tls.QUICServer(getQUICConfig(tlsConf, localAddr, remoteAddr))
 	return cs
 }
@@ -687,10 +701,16 @@ func (h *cryptoSetup) Get1RTTOpener() (ShortHeaderOpener, error) {
 }
 
 func (h *cryptoSetup) ConnectionState() ConnectionState {
-	return ConnectionState{
+	state := ConnectionState{
 		ConnectionState: h.conn.ConnectionState(),
 		Used0RTT:        h.used0RTT.Load(),
 	}
+	// JLS BEGIN: report JLS authentication when the TLS stack supports it.
+	if s, ok := h.conn.(jlsStater); ok {
+		state.JLS = s.jlsState()
+	}
+	// JLS END
+	return state
 }
 
 func wrapError(err error) error {

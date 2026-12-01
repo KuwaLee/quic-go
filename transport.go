@@ -155,6 +155,9 @@ type Transport struct {
 	statelessResetter *statelessResetter
 
 	server *baseServer
+	// JLS BEGIN: fast-path pointer for internal camouflage forwarding.
+	jlsForwarder atomic.Pointer[jlsForwarder]
+	// JLS END
 
 	conn rawConn
 
@@ -212,6 +215,16 @@ func (t *Transport) createServer(tlsConf *tls.Config, conf *Config, allow0RTT bo
 		return nil, errListenerAlreadySet
 	}
 	conf = populateConfig(conf)
+	// JLS BEGIN: require TLS authentication and reject pre-authentication Retry output.
+	if conf.JLSConfig != nil {
+		if len(conf.JLSConfig.Users) == 0 && conf.JLSConfig.GetUsers == nil {
+			return nil, errJLSConfigDisabled
+		}
+		if conf.JLSConfig.forwardingEnabled() && t.VerifySourceAddress != nil {
+			return nil, errJLSVerifySourceAddr
+		}
+	}
+	// JLS END
 	if err := t.init(false); err != nil {
 		return nil, err
 	}
@@ -236,6 +249,9 @@ func (t *Transport) createServer(tlsConf *tls.Config, conf *Config, allow0RTT bo
 		allow0RTT,
 	)
 	t.server = s
+	// JLS BEGIN: avoid adding a mutex to the packet receive path.
+	t.jlsForwarder.Store(s.jlsForwarder)
+	// JLS END
 	return s, nil
 }
 
@@ -502,6 +518,9 @@ func (t *Transport) closeServer() {
 	defer t.mutex.Unlock()
 
 	t.server = nil
+	// JLS BEGIN: stop routing packets to the closed camouflage forwarder.
+	t.jlsForwarder.Store(nil)
+	// JLS END
 	if t.isSingleUse {
 		t.closeErr = ErrServerClosed
 	}
@@ -523,6 +542,9 @@ func (t *Transport) close(e error) {
 	t.closeErr = e
 	server := t.server
 	t.server = nil
+	// JLS BEGIN: stop routing packets to the closed camouflage forwarder.
+	t.jlsForwarder.Store(nil)
+	// JLS END
 	if server != nil {
 		t.mutex.Unlock()
 		server.close(e, true)
@@ -581,7 +603,21 @@ func (t *Transport) handlePacket(p receivedPacket) {
 	if len(p.data) == 0 {
 		return
 	}
+	// JLS BEGIN: existing camouflage flows are handled before QUIC demux.
+	jlsForwarder := t.getJLSForwarder()
+	if jlsForwarder != nil && jlsForwarder.handleForwardedClientPacket(p) {
+		return
+	}
+	// JLS END
 	if !wire.IsPotentialQUICPacket(p.data[0]) && !wire.IsLongHeaderPacket(p.data[0]) {
+		// JLS BEGIN: a greased short-header QUIC packet is indistinguishable
+		// from other UDP here, so let the configured QUIC upstream decide.
+		if jlsForwarder != nil {
+			jlsForwarder.handleCamouflagePathPacket(p)
+			p.buffer.Release()
+			return
+		}
+		// JLS END
 		t.handleNonQUICPacket(p)
 		return
 	}
@@ -614,6 +650,15 @@ func (t *Transport) handlePacket(p receivedPacket) {
 		return
 	}
 	if !wire.IsLongHeaderPacket(p.data[0]) {
+		// JLS BEGIN: let the camouflage upstream validate unmatched QUIC paths.
+		// If forwarding is currently limited, silence is safer than a local
+		// Stateless Reset with a fingerprint unrelated to the camouflage target.
+		if jlsForwarder != nil {
+			jlsForwarder.handleCamouflagePathPacket(p)
+			p.buffer.Release()
+			return
+		}
+		// JLS END
 		if statelessResetQueued := t.maybeSendStatelessReset(p); !statelessResetQueued {
 			if t.Tracer != nil {
 				t.Tracer.RecordEvent(qlog.PacketDropped{
@@ -642,6 +687,13 @@ func (t *Transport) handlePacket(p receivedPacket) {
 	}
 	t.server.handlePacket(p)
 }
+
+// JLS BEGIN: lock-free access to the endpoint's camouflage forwarder.
+func (t *Transport) getJLSForwarder() *jlsForwarder {
+	return t.jlsForwarder.Load()
+}
+
+// JLS END
 
 func (t *Transport) maybeSendStatelessReset(p receivedPacket) (statelessResetQueued bool) {
 	if t.StatelessResetKey == nil {

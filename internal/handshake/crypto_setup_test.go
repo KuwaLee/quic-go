@@ -94,6 +94,7 @@ func TestMessageReceivedAtWrongEncryptionLevel(t *testing.T) {
 		&wire.TransportParameters{StatelessResetToken: &token},
 		testdata.GetTLSConfig(),
 		false,
+		nil, // JLS
 		utils.NewRTTStats(),
 		nil,
 		utils.DefaultLogger.WithPrefix("server"),
@@ -211,6 +212,7 @@ func handshakeWithTLSConf(
 		serverTransportParameters,
 		serverConf,
 		enable0RTT,
+		nil, // JLS
 		serverRTTStats,
 		nil,
 		utils.DefaultLogger.WithPrefix("server"),
@@ -308,6 +310,7 @@ func TestTransportParameters(t *testing.T) {
 		sTransportParameters,
 		serverConf,
 		false,
+		nil, // JLS
 		utils.NewRTTStats(),
 		nil,
 		utils.DefaultLogger.WithPrefix("server"),
